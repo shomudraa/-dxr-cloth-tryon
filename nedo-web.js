@@ -94,11 +94,14 @@ fn nbr(k:u32)->u32 { return SU[${o.nbr}u + k]; }
 fn caps(c:u32)->Cap { return CP.c[c]; }
 
 fn pinned(i:u32)->bool { return sv(PINT,i).w > 0.5; }
-fn silu(x:f32)->f32 { return x / (1.0 + exp(-x)); }
+fn silu(x:f32)->f32 { return x / (1.0 + exp(clamp(-x, -80.0, 80.0))); }
 fn erf_(x:f32)->f32 { let s = sign(x); let a = abs(x); let t = 1.0/(1.0+0.3275911*a);
   let y = 1.0 - (((((1.061405429*t - 1.453152027)*t) + 1.421413741)*t - 0.284496736)*t + 0.254829592)*t*exp(-a*a); return s*y; }
 fn gelu(x:f32)->f32 { return 0.5*x*(1.0+erf_(x*0.70710678)); }
-fn sclip(x:vec3f)->vec3f { return 10.0*tanh(x/10.0); }
+fn th(x:f32)->f32 { let y = clamp(x, -15.0, 15.0); let e = exp(2.0*y); return (e - 1.0)/(e + 1.0); } // safe tanh (built-in can give NaN on some GPUs)
+fn th3(v:vec3f)->vec3f { return vec3f(th(v.x), th(v.y), th(v.z)); }
+fn fin(x:f32)->bool { return x == x && abs(x) < 1e30; }
+fn sclip(x:vec3f)->vec3f { return 10.0*th3(x/10.0); }
 
 // nearest capsule: returns surface point (xyz) and outward normal, plus surface motion this step
 struct Hit { p:vec3f, n:vec3f, d:vec3f, gap:f32 };
@@ -204,7 +207,7 @@ fn layernorm(v:ptr<function, array<f32,96>>, wo:u32, bo:u32) {
 
 @compute @workgroup_size(${WG}) fn encode(@builtin(global_invocation_id) g:vec3u) {
   let i = g.x; if (i >= P.n) { return; }
-  let rms = NB[0]; let us = exp(vec3f(NB[1], NB[2], NB[3]));
+  let rms = select(1.0, NB[0], fin(NB[0]) && NB[0] > 0.0); let us = exp(clamp(vec3f(NB[1], NB[2], NB[3]), vec3f(-20.0), vec3f(5.0)));
   var f: array<f32,9>;
   let a = sclip(sv(GRAD,i).xyz/rms); let b = sclip(sv(LASTG,i).xyz/rms); let c = sclip(sv(LASTU,i).xyz/us);
   f[0]=a.x; f[1]=a.y; f[2]=a.z; f[3]=b.x; f[4]=b.y; f[5]=b.z; f[6]=c.x; f[7]=c.y; f[8]=c.z;
@@ -234,7 +237,7 @@ fn layernorm(v:ptr<function, array<f32,96>>, wo:u32, bo:u32) {
   var d: array<f32,96>;
   for (var j=0u;j<96u;j++){ var s = Wt(${off('direction_head.0.bias')}u+j); for (var k=0u;k<96u;k++){ s += Wt(${off('direction_head.0.weight')}u+j*96u+k)*h[k]; } d[j] = silu(s); }
   var r = vec3f(0.0);
-  for (var c=0u;c<3u;c++){ var s = Wt(${off('direction_head.2.bias')}u+c); for (var k=0u;k<96u;k++){ s += Wt(${off('direction_head.2.weight')}u+c*96u+k)*d[k]; } r[c] = tanh(s); }
+  for (var c=0u;c<3u;c++){ var s = Wt(${off('direction_head.2.bias')}u+c); for (var k=0u;k<96u;k++){ s += Wt(${off('direction_head.2.weight')}u+c*96u+k)*d[k]; } r[c] = th(s); }
   svw(DIR,i,vec4f(r, 0.0));
 }
 
@@ -245,7 +248,7 @@ var<workgroup> hid: array<f32, 96>;
   var a = Wt(${off('scale_head.0.bias')}u+l); for (var k=0u;k<96u;k++){ a += Wt(${off('scale_head.0.weight')}u+l*96u+k)*pool[k]; } hid[l] = silu(a); workgroupBarrier();
   if (l < 3u) {
     var b = Wt(${off('scale_head.2.bias')}u+l); for (var k=0u;k<96u;k++){ b += Wt(${off('scale_head.2.weight')}u+l*96u+k)*hid[k]; }
-    let ctl = 2.0*tanh(b/2.0) - 1.0; let ls = max(NB[1u+l] + ctl, -20.0);
+    let ctl = 2.0*th(b/2.0) - 1.0; var ls = max(NB[1u+l] + ctl, -20.0); if (!fin(ls)) { ls = -9.0; }
     NB[4u+l] = ls; NB[1u+l] = min(ls, P.maxlog);
   }
 }
@@ -257,6 +260,7 @@ var<workgroup> hid: array<f32, 96>;
   else {
     let u = exp(vec3f(NB[4], NB[5], NB[6]))*sv(DIR,i).xyz; let l = length(u);
     p = c + u*min(1.0, P.maxstep/max(l,1e-12)); p = projectOut(p);
+    if (!(fin(p.x) && fin(p.y) && fin(p.z))) { p = c; }
   }
   svw(LASTU,i,vec4f(p - c, 0.0)); svw(LASTG,i,sv(GRAD,i)); svw(CAND,i,vec4f(p, 0.0));
 }

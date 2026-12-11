@@ -61,7 +61,7 @@ const stage = $('stage'), vid = $('vid'), gl = $('gl'), msg = $('msg');
 const QUAL = { fast: { sub: 1, it: 4, dt: 1 / 60 }, bal: { sub: 2, it: 4, dt: 1 / 120 }, high: { sub: 4, it: 5, dt: 1 / 240 } };
 const COLORS = [['Crimson', '#a8243a'], ['Ivory', '#ece4d4'], ['Indigo', '#2b3a6b'], ['Olive', '#5d6238'], ['Mustard', '#c08b2c']];
 
-let device = null, W = null, G = null, solver = null, rig = null, building = false, garment = 'Women_Sweatshirt', quality = 'bal';
+let gpuName = '', device = null, W = null, G = null, solver = null, rig = null, building = false, garment = 'Women_Sweatshirt', quality = 'bal';
 let mode = null, facing = 'user', landmarker = null, lastVT = -1, S = 0, VW = 1280, VH = 720;
 
 /* three.js */
@@ -89,7 +89,7 @@ new ResizeObserver(resize).observe(stage);
 /* cloth engine */
 async function initGPU() {
   if (!navigator.gpu) throw new Error('This browser has no WebGPU. Use Chrome on Android or desktop, or Safari on iOS 26 or newer.');
-  const ad = await navigator.gpu.requestAdapter(); if (!ad) throw new Error('No WebGPU adapter on this device.');
+  const ad = await navigator.gpu.requestAdapter(); if (!ad) throw new Error('No WebGPU adapter on this device.'); gpuName = [ad.info?.vendor, ad.info?.architecture].filter(Boolean).join(' ') || 'gpu';
   device = await ad.requestDevice(); device.lost.then(i => $('err').textContent = 'GPU lost: ' + i.message);
   const [w, g] = await Promise.all([fetch('nedo_weights.json').then(r => r.json()), fetch('garments.json').then(r => r.json())]);
   W = weightsFromJSON(w); G = g;
@@ -177,7 +177,7 @@ function frame(now) {
   }
   renderer.render(scene, cam);
   frames++; if (now - ft > 600) { fps = frames * 1000 / (now - ft); frames = 0; ft = now;
-    $('stats').textContent = `${fps.toFixed(0)} fps · cloth ${simMs.toFixed(1)} ms · ${solver ? solver.N + ' cloth points' : 'loading'} · ${QUAL[quality].sub}×${QUAL[quality].it} iterations · ${mode || 'idle'}${resets ? ' · resets ' + resets : ''}`; }
+    $('stats').textContent = `${fps.toFixed(0)} fps · cloth ${simMs.toFixed(1)} ms · ${solver ? solver.N + ' cloth points' : 'loading'} · ${QUAL[quality].sub}×${QUAL[quality].it} iterations · ${mode || 'idle'}${resets ? ' · resets ' + resets : ''} · ${gpuName}`; }
 }
 
 async function loadPose() {
