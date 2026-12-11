@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dhaka XR cloth try on test</title>
+<style>
+/* Dark stage, ivory text, one blue accent. Stage on top, controls below. */
+:root{--bg:#0e0f12;--panel:#17191e;--ink:#efe9de;--mute:#9b978f;--acc:#6f86ff;--line:#2a2d35}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow-x:clip}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px max(3vw,12px)}
+header b{font-weight:600}header span{color:var(--mute);font-size:13px}
+.wrap{display:flex;justify-content:center;padding:0 max(2vw,8px)}
+.stage{position:relative;--ar:1.7778;aspect-ratio:var(--ar);width:min(100%,calc((100svh - 200px) * var(--ar)));background:#000;border-radius:14px;overflow:hidden}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%}
+.mirror video{transform:scaleX(-1)}
+#msg{position:absolute;inset:0;display:grid;place-content:center;text-align:center;gap:14px;padding:20px;background:radial-gradient(circle at 50% 40%,#1d2130,#0b0c10)}
+#msg p{margin:0;color:var(--mute);max-width:460px;margin-inline:auto}
+#msg h1{margin:0;font-size:clamp(22px,4vw,34px);line-height:1.1}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;padding:10px max(2vw,8px)}
+button,select{min-height:40px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit;padding:0 14px;cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button:focus-visible,select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.sw{width:34px;height:34px;border-radius:50%;border:2px solid var(--line);padding:0;min-height:0}.sw.on{border-color:#fff}
+#stats{font:12px/1.4 ui-monospace,Menlo,monospace;color:var(--mute);text-align:center;padding:0 8px 6px}
+footer{font-size:12px;color:var(--mute);text-align:center;padding:0 12px 16px}footer a{color:var(--mute)}
+.hide{display:none!important}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<header><b>Dhaka XR · Cloth try on</b><span>NeDO neural cloth on WebGPU · test</span></header>
+<div class="wrap"><div class="stage" id="stage">
+  <video id="vid" playsinline muted></video>
+  <canvas id="gl"></canvas>
+  <div id="msg">
+    <h1>Live cloth try on</h1>
+    <p>Stand back so your shoulders, hips and hands are in view. Move your arms and turn to see the cloth react.</p>
+    <div><button class="pri" id="bCam">Start camera</button> <button id="bDemo">Demo without camera</button></div>
+    <p id="err"></p>
+  </div>
+</div></div>
+<div class="bar">
+  <select id="sGar" aria-label="Garment"><option value="Women_Sweatshirt">Sweatshirt</option><option value="Female_T_Shirt">T shirt</option><option value="Women_Skirt">Skirt</option></select>
+  <span id="sws"></span>
+  <select id="sQ" aria-label="Quality"><option value="fast">Fast</option><option value="bal" selected>Balanced</option><option value="high">High</option></select>
+  <button id="bFlip" class="hide">Flip camera</button>
+  <button id="bReset">Reset cloth</button>
+</div>
+<div id="stats">Waiting to start</div>
+<footer>Garments by Style3D (<a href="LICENSE-style3d.txt">BSD 3 Clause</a>). Cloth solver ported from NeDO by Zhou et al., Dalian University of Technology and NVIDIA (<a href="LICENSE-nedo.txt">Apache 2.0</a>).</footer>
+
+<script type="module">
+import * as THREE from 'three';
+import { prepareMesh, NeDO, weightsFromJSON } from './nedo-web.js';
+import { Rig, demoJoints, carryMatrix } from './rig.js';
+{
+const $ = id => document.getElementById(id);
+const stage = $('stage'), vid = $('vid'), gl = $('gl'), msg = $('msg');
+const QUAL = { fast: { sub: 1, it: 4, dt: 1 / 60 }, bal: { sub: 2, it: 4, dt: 1 / 120 }, high: { sub: 4, it: 5, dt: 1 / 240 } };
+const COLORS = [['Crimson', '#a8243a'], ['Ivory', '#ece4d4'], ['Indigo', '#2b3a6b'], ['Olive', '#5d6238'], ['Mustard', '#c08b2c']];
+
+let device = null, W = null, G = null, solver = null, rig = null, building = false, garment = 'Women_Sweatshirt', quality = 'bal';
+let mode = null, facing = 'user', landmarker = null, lastVT = -1, S = 0, VW = 1280, VH = 720;
+
+/* three.js */
+const renderer = new THREE.WebGLRenderer({ canvas: gl, alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const scene = new THREE.Scene(), cam = new THREE.OrthographicCamera(0, VW, 0, -VH, -50000, 50000);
+scene.add(new THREE.HemisphereLight(0xfff6ea, 0x30323a, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2.0); scene.add(sun, sun.target);
+const grp = new THREE.Group(); scene.add(grp);
+const mat = new THREE.MeshPhysicalMaterial({ color: COLORS[0][1], roughness: 0.85, sheen: 0.7, sheenRoughness: 0.5, sheenColor: 0xffffff, side: THREE.DoubleSide });
+let geo = null, meshObj = null;
+const manMat = new THREE.MeshStandardMaterial({ color: 0x8d7a6b, roughness: 0.6 }), man = new THREE.Group(); grp.add(man); man.visible = false;
+const limbs = Array.from({ length: 11 }, () => { const m = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 14), manMat); man.add(m); return m; });
+const head = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), manMat); man.add(head);
+const Y = new THREE.Vector3(0, 1, 0);
+function placeLimb(m, a, b, r) { const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b), d = B.clone().sub(A); const L = d.length();
+  m.position.copy(A).addScaledVector(d, .5); m.scale.set(r, L + 2 * r, r); m.quaternion.setFromUnitVectors(Y, d.normalize()); }
+
+function resize() {
+  stage.style.setProperty('--ar', VW / VH); const r = stage.getBoundingClientRect(); renderer.setSize(r.width, r.height, false);
+  cam.right = VW; cam.bottom = -VH; cam.updateProjectionMatrix(); sun.position.set(VW * .3, -VH * .05, 5000); sun.target.position.set(VW / 2, -VH / 2, 0);
+}
+new ResizeObserver(resize).observe(stage);
+
+/* cloth engine */
+async function initGPU() {
+  if (!navigator.gpu) throw new Error('This browser has no WebGPU. Use Chrome on Android or desktop, or Safari on iOS 26 or newer.');
+  const ad = await navigator.gpu.requestAdapter(); if (!ad) throw new Error('No WebGPU adapter on this device.');
+  device = await ad.requestDevice(); device.lost.then(i => $('err').textContent = 'GPU lost: ' + i.message);
+  const [w, g] = await Promise.all([fetch('nedo_weights.json').then(r => r.json()), fetch('garments.json').then(r => r.json())]);
+  W = weightsFromJSON(w); G = g;
+}
+async function buildSolver(J) {
+  building = true; reading = false; const q = QUAL[quality];
+  const V = G[garment].v, F = G[garment].f; rig = new Rig(V, F, garment.includes('Skirt') ? 'skirt' : 'top');
+  const mesh = prepareMesh(V, F);
+  solver = await NeDO.create(device, mesh, W, V, { iterations: q.it, dt: q.dt, maxstep: 0.015 });
+  solver.setPositions(rig.initial(J)); last = { T: rig.pinTargets(J), C: rig.capsules(J), M: rig.matrix(J) };
+  if (meshObj) { grp.remove(meshObj); geo.dispose(); }
+  geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(rig.initial(J), 3)); geo.setIndex(F); geo.computeVertexNormals();
+  meshObj = new THREE.Mesh(geo, mat); meshObj.frustumCulled = false; grp.add(meshObj); building = false;
+}
+let last = null, reading = false, simMs = 0, demoT = 0, resets = 0;
+function simulate(J) {
+  if (reading) return; // wait for the GPU to finish the previous frame
+  const q = QUAL[quality], T = rig.pinTargets(J), C = rig.capsules(J), M = rig.matrix(J), t0 = performance.now(); demoT += 1 / 60;
+  const L = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  for (let k = 1; k <= q.sub; k++) {
+    const a = k / q.sub, a0 = (k - 1) / q.sub, Ti = new Float32Array(T.length);
+    for (let i = 0; i < T.length; i++) Ti[i] = last.T[i] + (T[i] - last.T[i]) * a;
+    solver.setPins(rig.pins, Ti);
+    solver.setCapsules(C.map((c, j) => ({ a0: L(last.C[j].a, c.a, a0), b0: L(last.C[j].b, c.b, a0), a1: L(last.C[j].a, c.a, a), b1: L(last.C[j].b, c.b, a), r: c.r })));
+    solver.step(k === 1 ? carryMatrix(M, last.M) : null);
+  }
+  last = { T, C, M };
+  { reading = true; const sv = solver; solver.read('pos').then(p => { if (sv !== solver) { reading = false; return; }
+      const o = M.slice(12, 15); let bad = false;
+      for (let i = 0; i < sv.N; i++) { const d = Math.hypot(p[i * 4] - o[0], p[i * 4 + 1] - o[1], p[i * 4 + 2] - o[2]); if (!(d < 2.0)) { bad = true; break; } }
+      if (bad) { reading = false; resets++; solver = null; return; }
+      const P = geo.attributes.position.array; for (let i = 0; i < solver.N; i++) { P[i * 3] = p[i * 4]; P[i * 3 + 1] = p[i * 4 + 1]; P[i * 3 + 2] = p[i * 4 + 2]; }
+      geo.attributes.position.needsUpdate = true; geo.computeVertexNormals(); reading = false; simMs = simMs * .8 + (performance.now() - t0) * .2;
+    }).catch(() => reading = false); }
+}
+
+/* pose to sim space: metres, y up, facing +z (not mirrored) */
+const NEED = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+let J = null;
+function ingest(lm, wl) {
+  const px = i => [lm[i].x * VW, lm[i].y * VH], mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const s1 = mid(px(11), px(12)), h1 = mid(px(23), px(24));
+  const w3 = i => [wl[i].x, wl[i].y, wl[i].z], wm = (a, b) => w3(a).map((v, k) => (v + w3(b)[k]) / 2);
+  const tw = Math.hypot(...wm(11, 12).map((v, k) => v - wm(23, 24)[k])) || 0.5, st = Math.hypot(s1[0] - h1[0], s1[1] - h1[1]) / tw;
+  S = S ? S * .92 + st * .08 : st;
+  const nj = {};
+  for (const i of NEED) { const p = px(i); nj[i] = [p[0] / S, -p[1] / S, -wl[i].z]; nj[i].v = lm[i].visibility ?? 1; }
+  // legs out of view: extend from hips
+  const sh = [(nj[11][0] + nj[12][0]) / 2, (nj[11][1] + nj[12][1]) / 2, (nj[11][2] + nj[12][2]) / 2];
+  const hp = [(nj[23][0] + nj[24][0]) / 2, (nj[23][1] + nj[24][1]) / 2, (nj[23][2] + nj[24][2]) / 2];
+  const dn = hp.map((v, k) => v - sh[k]), tl = Math.hypot(...dn); dn.forEach((v, k) => dn[k] = v / tl);
+  for (const [h, k, a] of [[23, 25, 27], [24, 26, 28]]) {
+    if (nj[k].v < .5 || lm[k].y > 1) nj[k] = nj[h].map((v, q) => v + dn[q] * tl * .95);
+    if (nj[a].v < .5 || lm[a].y > 1) nj[a] = nj[k].map((v, q) => v + dn[q] * tl * .9);
+  }
+  if (!J) J = nj; else for (const i of NEED) { const keep = (nj[i].v ?? 1) < .3 && i >= 13 && i <= 16; if (!keep) J[i] = J[i].map((v, k) => v * .4 + nj[i][k] * .6); }
+}
+function placeGroup(mirror) { grp.scale.set(S * (mirror ? -1 : 1), S, S); grp.position.set(mirror ? VW : 0, 0, 0); }
+
+/* main loop */
+let frames = 0, fps = 0, ft = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (mode === 'demo') {
+    S = VH / 2.0; const d = demoJoints(demoT); J = {};
+    for (const k in d) J[k] = [d[k][0] + VW / 2 / S, d[k][1] - 1.95, d[k][2]];
+    placeGroup(false);
+  } else if (mode === 'cam' && landmarker && vid.readyState >= 2 && vid.currentTime !== lastVT) {
+    lastVT = vid.currentTime; const r = landmarker.detectForVideo(vid, now);
+    if (r.landmarks && r.landmarks[0]) ingest(r.landmarks[0], r.worldLandmarks[0]);
+    placeGroup(facing === 'user');
+  }
+  if (J && G && device && !building) {
+    if (!solver) buildSolver(J); else simulate(J);
+    if (mode === 'demo' && rig) { man.visible = true; rig.capsules(J).forEach((c, i) => placeLimb(limbs[i], c.a, c.b, c.r * .9)); head.position.set(...J[0]); head.scale.setScalar(0.1); }
+  }
+  renderer.render(scene, cam);
+  frames++; if (now - ft > 600) { fps = frames * 1000 / (now - ft); frames = 0; ft = now;
+    $('stats').textContent = `${fps.toFixed(0)} fps · cloth ${simMs.toFixed(1)} ms · ${solver ? solver.N + ' cloth points' : 'loading'} · ${QUAL[quality].sub}×${QUAL[quality].it} iterations · ${mode || 'idle'}${resets ? ' · resets ' + resets : ''}`; }
+}
+
+async function loadPose() {
+  const v = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+  const fs = await v.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  const opt = d => ({ baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task', delegate: d }, runningMode: 'VIDEO', numPoses: 1 });
+  try { return await v.PoseLandmarker.createFromOptions(fs, opt('GPU')); } catch (e) { return await v.PoseLandmarker.createFromOptions(fs, opt('CPU')); }
+}
+async function start(kind) {
+  $('err').textContent = 'Loading cloth engine...';
+  try {
+    if (!device) await initGPU();
+    if (kind === 'cam') {
+      if (vid.srcObject) vid.srcObject.getTracks().forEach(t => t.stop());
+      $('err').textContent = 'Starting camera and body tracking...';
+      vid.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+      await vid.play(); VW = vid.videoWidth; VH = vid.videoHeight; stage.classList.toggle('mirror', facing === 'user');
+      if (!landmarker) landmarker = await loadPose(); man.visible = false; $('bFlip').classList.remove('hide');
+    } else { VW = 1280; VH = 720; }
+    J = null; S = 0; solver = null; mode = kind; msg.classList.add('hide'); resize();
+  } catch (e) { $('err').textContent = 'Could not start: ' + (e.message || e); }
+}
+$('bCam').onclick = () => start('cam'); $('bDemo').onclick = () => start('demo');
+$('bFlip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; start('cam'); };
+$('sGar').onchange = e => { garment = e.target.value; solver = null; };
+$('sQ').onchange = e => { quality = e.target.value; solver = null; };
+$('bReset').onclick = () => { solver = null; };
+$('sws').innerHTML = COLORS.map(c => `<button class="sw" title="${c[0]}" aria-label="${c[0]}" style="background:${c[1]}"></button>`).join(' ');
+document.querySelectorAll('.sw').forEach((b, i) => { b.onclick = () => { mat.color.set(COLORS[i][1]); document.querySelectorAll('.sw').forEach((x, k) => x.classList.toggle('on', k === i)); }; });
+document.querySelector('.sw').classList.add('on');
+resize(); requestAnimationFrame(frame);
+if (location.hash === '#demo') start('demo');
+}
+</script>
+</body>
+</html>
