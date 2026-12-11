@@ -99,7 +99,7 @@ async function buildSolver(J) {
   const V = G[garment].v, F = G[garment].f; rig = new Rig(V, F, garment.includes('Skirt') ? 'skirt' : 'top');
   const mesh = prepareMesh(V, F);
   solver = await NeDO.create(device, mesh, W, V, { iterations: q.it, dt: q.dt, maxstep: 0.015 });
-  solver.setPositions(rig.initial(J)); last = { T: rig.pinTargets(J), C: rig.capsules(J), M: rig.matrix(J) };
+  solver.setPositions(rig.initial(J)); last = { T: rig.pinTargets(J), C: rig.capsules(J), M: rig.matrix(J), S: rig.skin(J) };
   if (meshObj) { grp.remove(meshObj); geo.dispose(); }
   geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(rig.initial(J), 3)); geo.setIndex(F); geo.computeVertexNormals();
   meshObj = new THREE.Mesh(geo, mat); meshObj.frustumCulled = false; grp.add(meshObj); building = false;
@@ -107,16 +107,19 @@ async function buildSolver(J) {
 let last = null, reading = false, simMs = 0, demoT = 0, resets = 0;
 function simulate(J) {
   if (reading) return; // wait for the GPU to finish the previous frame
-  const q = QUAL[quality], T = rig.pinTargets(J), C = rig.capsules(J), M = rig.matrix(J), t0 = performance.now(); demoT += 1 / 60;
+  const q = QUAL[quality], T = rig.pinTargets(J), C = rig.capsules(J), M = rig.matrix(J), Sk = rig.skin(J), t0 = performance.now(); demoT += 1 / 60;
   const L = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
   for (let k = 1; k <= q.sub; k++) {
     const a = k / q.sub, a0 = (k - 1) / q.sub, Ti = new Float32Array(T.length);
     for (let i = 0; i < T.length; i++) Ti[i] = last.T[i] + (T[i] - last.T[i]) * a;
     solver.setPins(rig.pins, Ti);
     solver.setCapsules(C.map((c, j) => ({ a0: L(last.C[j].a, c.a, a0), b0: L(last.C[j].b, c.b, a0), a1: L(last.C[j].a, c.a, a), b1: L(last.C[j].b, c.b, a), r: c.r })));
-    solver.step(k === 1 ? carryMatrix(M, last.M) : null);
+    const Si = new Float32Array(Sk.length); for (let i = 0; i < Sk.length; i++) Si[i] = last.S[i] + (Sk[i] - last.S[i]) * a;
+    solver.setAttach(Si, rig.A);
+    if (k === 1) { const D = new Float32Array(Sk.length); for (let i = 0; i < Sk.length; i++) D[i] = (Sk[i] - last.S[i]) * 0.85; solver.setDelta(D); }
+    solver.step(k === 1);
   }
-  last = { T, C, M };
+  last = { T, C, M, S: Sk };
   { reading = true; const sv = solver; solver.read('pos').then(p => { if (sv !== solver) { reading = false; return; }
       const o = M.slice(12, 15); let bad = false;
       for (let i = 0; i < sv.N; i++) { const d = Math.hypot(p[i * 4] - o[0], p[i * 4 + 1] - o[1], p[i * 4 + 2] - o[2]); if (!(d < 2.0)) { bad = true; break; } }
@@ -145,7 +148,13 @@ function ingest(lm, wl) {
     if (nj[k].v < .5 || lm[k].y > 1) nj[k] = nj[h].map((v, q) => v + dn[q] * tl * .95);
     if (nj[a].v < .5 || lm[a].y > 1) nj[a] = nj[k].map((v, q) => v + dn[q] * tl * .9);
   }
-  if (!J) J = nj; else for (const i of NEED) { const keep = (nj[i].v ?? 1) < .3 && i >= 13 && i <= 16; if (!keep) J[i] = J[i].map((v, k) => v * .4 + nj[i][k] * .6); }
+  // arms not visible: let them hang beside the body
+  const sc = tl / 0.5;
+  for (const [s0, e, w, sg] of [[11, 13, 15, 1], [12, 14, 16, -1]]) {
+    if (nj[e].v < .5 || nj[w].v < .5) { const out = [(nj[11][0] - nj[12][0]) * sg, 0, 0], ol = Math.hypot(...out) || 1;
+      nj[e] = nj[s0].map((v, q) => v + dn[q] * .26 * sc + out[q] / ol * .06 * sc); nj[w] = nj[e].map((v, q) => v + dn[q] * .24 * sc + out[q] / ol * .03 * sc); }
+  }
+  if (!J) J = nj; else for (const i of NEED) J[i] = J[i].map((v, k) => k === 2 ? v * .75 + nj[i][k] * .25 : v * .45 + nj[i][k] * .55);
 }
 function placeGroup(mirror) { grp.scale.set(S * (mirror ? -1 : 1), S, S); grp.position.set(mirror ? VW : 0, 0, 0); }
 

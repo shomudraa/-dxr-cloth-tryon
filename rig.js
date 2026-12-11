@@ -57,13 +57,38 @@ export class Rig {
     } else {
       const neck = loops.reduce((a, b) => a.c[1] > b.c[1] ? a : b); const ny = neck.c[1];
       for (let i = 0; i < N; i++) { const v = p(i); if (v[1] > ny - 0.075 && Math.abs(v[0]) < 0.19) { pins.push(i); bind.push({ b: 'torso', l: toLocal(this.restTorso, v) }); } }
-      for (const L of loops) if (L.c[1] < 1.1 && Math.abs(L.c[0]) > 0.3) { // long sleeve cuffs follow the wrists
-        const side = L.c[0] > 0 ? 'L' : 'R', w = REST[side === 'L' ? 15 : 16];
-        for (const i of L.l) if (!pins.includes(i)) { pins.push(i); bind.push({ b: 'wrist' + side, off: sub(p(i), w) }); }
-      }
       this.base = 'torso';
     }
     this.pins = pins; this.bind = bind;
+    // skinning weights to bones (torso/hip frame + limbs), and attachment strength per vertex
+    this.bones = kind === 'skirt' ? [['base'], ['limb', 23, 25], ['limb', 24, 26]] : [['base'], ['limb', 11, 13], ['limb', 13, 15], ['limb', 12, 14], ['limb', 14, 16]];
+    const segD = (q, a, b, r) => { const ab = sub(b, a), t = Math.max(0, Math.min(1, dot(sub(q, a), ab) / dot(ab, ab))); return Math.max(len(sub(q, add(a, mul(ab, t)))) - r, 0.004); };
+    const nm = [0, 1.5, 0], hm = lerp(REST[23], REST[24], .5);
+    this.W = new Float32Array(N * this.bones.length); this.A = new Float32Array(N);
+    const ys = []; for (let i = 0; i < N; i++) ys.push(V[i * 3 + 1]); const ymin = Math.min(...ys), ymax = Math.max(...ys);
+    for (let i = 0; i < N; i++) {
+      const q = p(i); let tot = 0;
+      const d = this.bones.map(bn => bn[0] === 'base' ? (kind === 'skirt' ? segD(q, hm, add(hm, [0, -0.6, 0]), 0.14) : segD(q, nm, hm, 0.13)) : segD(q, REST[bn[1]], REST[bn[2]], 0.055));
+      d.forEach((v, k) => { const w = 1 / v ** 4; this.W[i * this.bones.length + k] = w; tot += w; });
+      for (let k = 0; k < this.bones.length; k++) this.W[i * this.bones.length + k] /= tot;
+      const h = (q[1] - ymin) / (ymax - ymin); // 0 at hem, 1 at top
+      this.A[i] = kind === 'skirt' ? 0.04 + 0.96 * h ** 3 : 0.12 + 0.88 * Math.min(1, h * 1.6);
+    }
+  }
+  skin(J) { // linear blend skinning of the rest garment onto the live body
+    const fr = this.frames(J), F = fr[this.base], R = this.base === 'hip' ? this.restHip : this.restTorso, nb = this.bones.length, N = this.N;
+    const rot = v => [dot(v, R.r), dot(v, R.up), dot(v, R.f)], torsoRot = v => { const l = rot(v); return add(mul(F.r, l[0]), add(mul(F.up, l[1]), mul(F.f, l[2]))); };
+    const limb = this.bones.map(bn => { if (bn[0] === 'base') return null; const a0 = REST[bn[1]], b0 = REST[bn[2]];
+      const d0 = norm(torsoRot(sub(b0, a0))), d1 = norm(sub(J[bn[2]], J[bn[1]])); return { a0, a1: J[bn[1]], d0, d1 }; });
+    const out = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const q = [this.V[i * 3], this.V[i * 3 + 1], this.V[i * 3 + 2]]; let acc = [0, 0, 0];
+      for (let k = 0; k < nb; k++) { const w = this.W[i * nb + k]; if (w < 1e-3) continue;
+        let t; if (!limb[k]) t = toWorld(F, toLocal(R, q)); else { const L = limb[k]; t = add(L.a1, mul(rotBetween(L.d0, L.d1, torsoRot(sub(q, L.a0))), F.sx)); }
+        acc = add(acc, mul(t, w)); }
+      out.set(acc, i * 3);
+    }
+    return out;
   }
   frames(J) {
     return { torso: frame(J, 11, 12, 23, 24, this.restTorso), hip: frame(J, 23, 24, 11, 12, this.restHip) };
@@ -87,7 +112,8 @@ export class Rig {
     const t = [0, 1, 2].map(rw => F.o[rw] - (A[0][rw] * R.o[0] + A[1][rw] * R.o[1] + A[2][rw] * R.o[2]));
     return [...A[0], 0, ...A[1], 0, ...A[2], 0, ...t, 1];
   }
-  initial(J) { // whole garment placed with the base frame
+  initial(J) { return this.skin(J); }
+  initialRigid(J) { // whole garment placed with the base frame
     const F = this.frames(J)[this.base], R = this.base === 'hip' ? this.restHip : this.restTorso, out = new Float32Array(this.N * 3);
     for (let i = 0; i < this.N; i++) out.set(toWorld(F, toLocal(R, [this.V[i * 3], this.V[i * 3 + 1], this.V[i * 3 + 2]])), i * 3);
     return out;

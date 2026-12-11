@@ -73,7 +73,7 @@ struct Caps { c: array<Cap, ${MAXCAPS}> };
 @group(0) @binding(5) var<storage, read> SU: array<u32>;           // faces, hinges, adjOff, adj, nbOff, nbr
 // state slots
 fn ix(slot:u32, i:u32)->u32 { return slot*P.n + i; }
-const POS=0u; const VEL=1u; const PVEL=2u; const CAND=3u; const INERT=4u; const GRAD=5u; const LASTG=6u; const LASTU=7u; const DIR=8u; const PINT=9u;
+const POS=0u; const VEL=1u; const PVEL=2u; const CAND=3u; const INERT=4u; const GRAD=5u; const LASTG=6u; const LASTU=7u; const DIR=8u; const PINT=9u; const ATT=10u; const DELTA=11u;
 fn sv(slot:u32, i:u32)->vec4f { return SV[ix(slot,i)]; }
 fn svw(slot:u32, i:u32, v:vec4f) { SV[ix(slot,i)] = v; }
 fn stats(k:u32)->f32 { return NB[k]; }
@@ -124,7 +124,7 @@ fn projectOut(x:vec3f)->vec3f {
 
 @compute @workgroup_size(${WG}) fn carry(@builtin(global_invocation_id) g:vec3u) {
   let i = g.x; if (i >= P.n) { return; }
-  let p = (P.carry * vec4f(sv(POS,i).xyz, 1.0)).xyz; svw(POS,i,vec4f(p,0.0));
+  let p = sv(POS,i).xyz + sv(DELTA,i).xyz; svw(POS,i,vec4f(p,0.0));
 }
 
 @compute @workgroup_size(${WG}) fn predict(@builtin(global_invocation_id) g:vec3u) {
@@ -163,6 +163,7 @@ fn bendG(h:u32, slot:u32)->vec3f {
   if (pinned(i)) { svw(GRAD,i,vec4f(0.0)); return; }
   let x = sv(CAND,i).xyz; let m = mass(i);
   var tot = m*(x - sv(INERT,i).xyz)/(P.dt*P.dt); tot.y += P.gravity*m;
+  let at = sv(ATT,i); tot += at.w*m*P.pad2*(x - at.xyz); // soft attachment to the skinned garment
   if (P.ncaps > 0u) {
     let h = nearest(x); let gap = dot(x - h.p, h.n); let pen = max(P.br - gap, 0.0); let load = P.bk*(pen/P.br)*pen;
     if (load > 0.0) {
@@ -284,7 +285,7 @@ export class NeDO {
     addU('faces', mesh.faces); addU('hinges', mesh.hinges.length ? mesh.hinges : new Uint32Array(4));
     addU('adjOff', mesh.adjOff); addU('adj', mesh.adj); addU('nbOff', mesh.nbOff); addU('nbr', mesh.nbr);
     const SUd = new Uint32Array(m); { let p = 0; for (const a of uparts) { SUd.set(a, p); p += a.length; } }
-    const sv = new Float32Array(N * 4 * 10); for (let i = 0; i < N; i++) sv.set([rest[i * 3], rest[i * 3 + 1], rest[i * 3 + 2], 0], i * 4);
+    const sv = new Float32Array(N * 4 * 12); for (let i = 0; i < N; i++) sv.set([rest[i * 3], rest[i * 3 + 1], rest[i * 3 + 2], 0], i * 4);
     const nb = new Float32Array(8 + N * 96 * 3); nb.set([1, Math.log(1e-4), Math.log(1e-4), Math.log(1e-4)]);
     this.b = { SV: buf(sv, S | CD | CS), NB: buf(nb, S | CD | CS), SF: buf(SFd), SU: buf(SUd) };
     this.params = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | CD });
@@ -299,10 +300,13 @@ export class NeDO {
     this.bg = device.createBindGroup({ layout, entries: [this.params, this.capsBuf, this.b.SV, this.b.NB, this.b.SF, this.b.SU].map((x, k) => ({ binding: k, resource: { buffer: x } })) });
     this.pipe = {};
     for (const e of ['carry', 'predict', 'gradient', 'reduce', 'encode', 'block', 'scale', 'apply', 'finish'])
-      this.pipe[e] = await device.createComputePipelineAsync({ layout: pl, compute: { module: mod, entryPoint: e } });
+      this.pipe[e] = device.createComputePipeline({ layout: pl, compute: { module: mod, entryPoint: e } });
     this.ncaps = 0; this.pinData = new Float32Array(N * 4);
   }
-  slot(k) { return ['pos', 'vel', 'pvel', 'cand', 'inert', 'grad', 'lastG', 'lastU', 'dir', 'pinT'].indexOf(k); }
+  slot(k) { return ['pos', 'vel', 'pvel', 'cand', 'inert', 'grad', 'lastG', 'lastU', 'dir', 'pinT', 'att', 'delta'].indexOf(k); }
+  writeSlot(k, arr4) { this.dev.queue.writeBuffer(this.b.SV, this.slot(k) * this.N * 16, arr4); }
+  setAttach(targets, weights) { const a = new Float32Array(this.N * 4); for (let i = 0; i < this.N; i++) a.set([targets[i * 3], targets[i * 3 + 1], targets[i * 3 + 2], weights[i]], i * 4); this.writeSlot('att', a); }
+  setDelta(d) { const a = new Float32Array(this.N * 4); for (let i = 0; i < this.N; i++) a.set([d[i * 3], d[i * 3 + 1], d[i * 3 + 2], 0], i * 4); this.writeSlot('delta', a); }
   setPins(indices, targets) { // targets: Float32Array len*3
     this.pinData.fill(0); indices.forEach((v, k) => this.pinData.set([targets[k * 3], targets[k * 3 + 1], targets[k * 3 + 2], 1], v * 4));
     this.dev.queue.writeBuffer(this.b.SV, this.slot('pinT') * this.N * 16, this.pinData);
@@ -321,7 +325,7 @@ export class NeDO {
     (carry || [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]).forEach((v, k) => dv.setFloat32(64 + k * 4, v, true));
     dv.setUint32(0, this.N, true); dv.setUint32(4, this.ncaps, true);
     const MU = 10, KA = 20, BULK = KA + MU, SLOPE = (BULK * (1e-10 - 1) - MU) / 2e-10;
-    [this.dt, this.maxstep, 9.81, MU, BULK, SLOPE, 0.002, 1000, 0.6, 0.01, Math.log(0.5 * 0.85 * 0.02), 0].forEach((v, k) => dv.setFloat32(16 + k * 4, v, true));
+    [this.dt, this.maxstep, 9.81, MU, BULK, SLOPE, 0.002, 1000, 0.6, 0.01, Math.log(0.5 * 0.85 * 0.02), this.attachK ?? 400].forEach((v, k) => dv.setFloat32(16 + k * 4, v, true));
     this.dev.queue.writeBuffer(this.params, 0, u);
   }
   encodeStep(enc, carry) {
@@ -333,7 +337,7 @@ export class NeDO {
     for (let it = 0; it < this.iterations; it++) { run('gradient', n); run('reduce', 1); run('encode', n); run('block', n); run('scale', 1); run('apply', n); }
     run('finish', n); pass.end();
   }
-  step(carry) { this.writeParams(carry); const enc = this.dev.createCommandEncoder(); this.encodeStep(enc, !!carry); this.dev.queue.submit([enc.finish()]); }
+  step(carry) { this.writeParams(); const enc = this.dev.createCommandEncoder(); this.encodeStep(enc, !!carry); this.dev.queue.submit([enc.finish()]); }
   async read(name = 'pos') {
     let src, off, size;
     if (name === 'stats') { src = this.b.NB; off = 0; size = 32; } else { src = this.b.SV; off = this.slot(name) * this.N * 16; size = this.N * 16; }
